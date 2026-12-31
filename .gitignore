@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+
+# Swift Package Manager and app bundles
+/.build/
+/.build-app/
+/build/
+
+# Xcode user state
+xcuserdata/
+*.xcuserstate
+DerivedData/
+
+# Local editor and temporary files
+*.swp
+*~
+
+.claude/
+.agents/
+
+# Local agent MCP config (contains Hangar token)
+.mcp.json
+.codex/config.toml
