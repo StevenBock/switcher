@@ -38,7 +38,7 @@ Dock previews use a separate passive pointer monitor. Dock Accessibility inspect
 Scripts/run-app.sh
 ```
 
-The build script creates `build/Switcher.app`. It uses the first available Apple Development signing identity so macOS can associate privacy permissions with a stable signature; if none is available, it falls back to ad-hoc signing. Override the identity when needed:
+The build script creates `build/Switcher.app`. It signs with a Developer ID Application certificate, or an Apple Development one if there is none, so macOS can associate privacy permissions with a stable signature; if neither is available, it falls back to ad-hoc signing. Override the identity when needed:
 
 ```sh
 SIGN_IDENTITY="Apple Development: Your Name (TEAMID)" Scripts/build-app.sh
@@ -60,7 +60,7 @@ Scripts/install-app.sh
 
 This builds a release, quits any running Switcher, installs it to `~/Applications/Switcher.app` (override with `INSTALL_DIR`), and opens it. Then choose **Launch at Login** from the menu-bar icon. The toggle registers the app with `SMAppService`; it appears under System Settings → General → Login Items. The toggle is disabled for copies running outside `/Applications` or `~/Applications`, so a development build can't take over the login item.
 
-Without an Apple Development signing identity, builds are ad-hoc signed. macOS then treats every build as a new app, so each install resets and re-requests Accessibility permission. Signing in to Xcode with an Apple ID creates a free Apple Development certificate that `build-app.sh` picks up automatically. Permissions then persist across installs.
+Without either certificate, builds are ad-hoc signed. macOS then treats every build as a new app, so each install resets and re-requests Accessibility permission. Signing in to Xcode with an Apple ID creates a free Apple Development certificate that `build-app.sh` picks up automatically. Permissions then persist across installs.
 
 ## First launch
 

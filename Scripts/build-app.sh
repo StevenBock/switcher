@@ -31,10 +31,18 @@ cp "$project_dir/Resources/AppIcon.icns" "$resources_dir/AppIcon.icns"
 
 sign_identity=${SIGN_IDENTITY:-}
 if [[ -z "$sign_identity" ]]; then
-    sign_identity=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)
+    # Developer ID first: macOS ties its permissions to the team, so they survive a renewed
+    # certificate, and an Apple Development certificate added later by Xcode changes nothing.
+    for kind in "Developer ID Application" "Apple Development"; do
+        sign_identity=$(security find-identity -v -p codesigning | sed -n "s/.*\"\(${kind}:[^\"]*\)\".*/\1/p" | head -n 1)
+        if [[ -n "$sign_identity" ]]; then break; fi
+    done
 fi
 sign_identity=${sign_identity:--}
-codesign --force --sign "$sign_identity" "$helpers_dir/SwitcherWatchdog"
-codesign --force --sign "$sign_identity" --identifier com.steven.switcher "$app_dir"
+sign_args=(--force --sign "$sign_identity")
+# Debug builds skip Apple's timestamp server, so they also work offline.
+if [[ "$configuration" == "debug" ]]; then sign_args+=(--timestamp=none); fi
+codesign "${sign_args[@]}" "$helpers_dir/SwitcherWatchdog"
+codesign "${sign_args[@]}" --identifier com.steven.switcher "$app_dir"
 
 print "$app_dir"

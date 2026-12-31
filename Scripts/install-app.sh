@@ -24,15 +24,17 @@ if pgrep -x Switcher >/dev/null; then
 fi
 
 mkdir -p "$install_dir"
+previous_signature=$(codesign -dv "$installed_app" 2>&1 || true)
 rm -rf "$installed_app"
 ditto "$built_app" "$installed_app"
 
-# An ad-hoc signature changes with every build, so macOS no longer honors the previous
-# Accessibility grant. Clear the stale entry so the permission prompt appears cleanly.
+# An ad-hoc signature changes with every build, so macOS no longer honors a grant given to an
+# ad-hoc build. Clear the stale entry so the permission prompt appears cleanly. Checking the
+# previous copy too covers the first install after switching to a certificate.
 signature_info=$(codesign -dv "$installed_app" 2>&1 || true)
-if [[ "$signature_info" == *"Signature=adhoc"* ]]; then
+if [[ "$previous_signature$signature_info" == *"Signature=adhoc"* ]]; then
     tccutil reset Accessibility com.steven.switcher >/dev/null 2>&1 || true
-    print "Ad-hoc signed: re-grant Accessibility (and Screen Recording if used) after this install."
+    print "Signature changed: re-grant Accessibility (and Screen Recording if used) after this install."
 fi
 
 open "$installed_app"
