@@ -1,0 +1,22 @@
+name: Switcher
+
+processes:
+  - name: Build App
+    command: CONFIGURATION=release Scripts/build-app.sh
+    autostart: false
+
+  - name: Run App
+    command: Scripts/run-app.sh
+    autostart: false
+
+  - name: Run Tests
+    command: swift test
+    autostart: false
+
+  - name: Restore Native Cmd+Tab
+    command: Scripts/restore-native-switcher.sh
+    autostart: false
+
+  - name: Install App
+    command: Scripts/install-app.sh
+    autostart: false
