@@ -9,7 +9,10 @@ A personal macOS utility that replaces the application-level `Cmd+Tab` switcher 
 - While the switcher is open, Right or Down moves forward and Left or Up moves backward.
 - Release Command to activate the selected window.
 - Move the pointer over a window to highlight it, then click it to open it immediately—even while Command remains held.
+- The highlight stays on the window the keys selected until the pointer moves a few points, so a small nudge of the mouse changes nothing.
+- Moving the pointer off a window into empty space, or out of the switcher, returns the highlight to the window the keys last selected.
 - Press Escape to cancel.
+- Other Command shortcuts, such as `Cmd+Q`, do nothing while the switcher is open, so they can't reach the app behind it. Screenshot shortcuts still work.
 - Click outside the switcher to cancel and keep the window you clicked.
 - Minimized windows are restored when selected.
 - Window thumbnails appear when Screen Recording permission is enabled; app icons are used otherwise.
@@ -19,9 +22,11 @@ A personal macOS utility that replaces the application-level `Cmd+Tab` switcher 
 - Click a preview's close button to use that window's native close action, including normal unsaved-changes prompts. The panel stays open with the remaining windows.
 
 Window metadata, icons, and previews are refreshed in the background. Each visible switcher session uses
-one frozen cache snapshot, avoiding thumbnail or icon pop-in while you are choosing a window.
+one frozen cache snapshot, avoiding thumbnail or icon pop-in while you are choosing a window. Only the
+front app's focused window is read at the moment you press `Cmd+Tab`, so a window you just clicked, opened,
+or closed is taken into account. An app that is too busy to answer keeps its windows and its place in the list.
 
-Switcher disables the native symbolic `Cmd+Tab` hotkeys while it is running, then registers `Cmd+Tab` and `Cmd+Shift+Tab` as application hot keys. Dedicated Core Graphics event taps handle held-Command sessions, arrow navigation, and pointer interaction. Switcher monitors the taps and reenables them if macOS disables them. If startup or recovery fails, normal Cmd+Tab is restored rather than left inactive. Normal exit also restores the native shortcuts, and a small watchdog process restores them if Switcher crashes or is force-quit.
+Switcher disables the native symbolic `Cmd+Tab` hotkeys while it is running, then registers `Cmd+Tab` and `Cmd+Shift+Tab` as application hot keys. Dedicated Core Graphics event taps handle held-Command sessions, arrow navigation, and pointer interaction. Switcher monitors the taps and reenables them if macOS disables them. If startup or recovery fails, normal Cmd+Tab is restored rather than left inactive. Normal exit also restores the native shortcuts, and a small watchdog process restores them if Switcher crashes or is force-quit. Only one copy can own Cmd+Tab, so opening another copy quits the one that is running.
 
 Dock previews use a separate passive pointer monitor. Dock Accessibility inspection runs on a serial background queue, so continuous pointer movement cannot stall the event taps that own Cmd+Tab. The status menu can turn Dock previews off without affecting keyboard switching.
 
@@ -79,7 +84,7 @@ Run the tests with:
 swift test
 ```
 
-Render the switcher with sample data, without granting permissions:
+Render the switcher with sample data, without granting permissions or affecting a copy that is already running:
 
 ```sh
 build/Switcher.app/Contents/MacOS/Switcher --demo
@@ -95,7 +100,9 @@ The app is split into a testable state core and AppKit services:
 
 - `WindowOrdering` maintains MRU order.
 - `SelectionState` owns forward/backward selection and wrapping.
+- `SwitcherSession` decides what each key does while Command is held, and when the session ends.
 - `KeyboardInterceptor` owns the global event tap.
+- `SingleInstance` quits an older copy when a new one opens.
 - `WindowRepository` discovers Accessibility windows.
 - `SwitcherPanelController` renders the non-activating overlay.
 - `DockHoverMonitor` identifies the running Dock app under the pointer.
@@ -110,6 +117,7 @@ Repository layout:
 - `Sources/SwitcherCore` — platform-light selection and ordering state
 - `Sources/SwitcherWatchdog` — crash recovery helper
 - `Tests/SwitcherCoreTests` — unit tests for state behavior
+- `Tests/SwitcherTests` — unit tests for the AppKit side, without event taps or hot keys
 - `Scripts` — build, run, install, and native-switcher recovery commands
 - `Resources/Info.plist` — application bundle metadata
 

@@ -1,3 +1,5 @@
+import Foundation
+
 public struct PointerLocation: Equatable {
     public let x: Double
     public let y: Double
@@ -8,26 +10,29 @@ public struct PointerLocation: Equatable {
     }
 }
 
-/// Prevents a panel appearing beneath a stationary cursor from being treated as pointer navigation.
+/// Keeps the window the keys selected until the pointer really moves, since the switcher often opens under it.
 public struct PointerMovementGate {
-    private var initialLocation: PointerLocation?
+    /// Ignores a hand that is only resting on the mouse.
+    private static let minimumDistance = 4.0
+
+    private var startLocation: PointerLocation?
 
     public init() {}
 
+    /// Call when a key opens the switcher or moves the selection.
     public mutating func reset(at location: PointerLocation) {
-        initialLocation = location
+        startLocation = location
     }
 
     public mutating func clear() {
-        initialLocation = nil
+        startLocation = nil
     }
 
-    public mutating func allowsSelection(at location: PointerLocation, tolerance: Double = 0.5) -> Bool {
-        guard let initialLocation else { return true }
-        let moved = abs(location.x - initialLocation.x) > tolerance
-            || abs(location.y - initialLocation.y) > tolerance
-        guard moved else { return false }
-        self.initialLocation = nil
+    public mutating func allowsSelection(at location: PointerLocation) -> Bool {
+        guard let startLocation else { return true }
+        let distance = hypot(location.x - startLocation.x, location.y - startLocation.y)
+        guard distance >= Self.minimumDistance else { return false }
+        self.startLocation = nil
         return true
     }
 }

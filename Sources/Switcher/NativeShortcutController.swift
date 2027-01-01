@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import SwitcherCore
 
 @_silgen_name("CGSSetSymbolicHotKeyEnabled")
 private func CGSSetSymbolicHotKeyEnabled(_ hotKey: Int, _ enabled: Bool) -> CGError
@@ -10,10 +11,9 @@ private func CGSSetSymbolicHotKeyEnabled(_ hotKey: Int, _ enabled: Bool) -> CGEr
 final class NativeShortcutController {
     private static let commandTabHotKey = 1
     private static let commandShiftTabHotKey = 2
-    private static let ownershipFile = URL(fileURLWithPath: NSTemporaryDirectory())
-        .appendingPathComponent("com.steven.switcher.owner", isDirectory: false)
 
     private(set) var hasOwnership = false
+    private let record = OwnershipRecord.standard
     private var ownershipToken: String?
 
     func takeOwnership() -> Bool {
@@ -21,10 +21,10 @@ final class NativeShortcutController {
         let token = UUID().uuidString
 
         do {
-            try token.write(to: Self.ownershipFile, atomically: true, encoding: .utf8)
+            try record.claim(for: token)
             try startWatchdog(token: token)
         } catch {
-            try? FileManager.default.removeItem(at: Self.ownershipFile)
+            record.release(token)
             NSLog("Switcher: unable to start native-shortcut watchdog: %@", error.localizedDescription)
             return false
         }
@@ -33,7 +33,7 @@ final class NativeShortcutController {
         let backward = CGSSetSymbolicHotKeyEnabled(Self.commandShiftTabHotKey, false)
         guard forward == .success, backward == .success else {
             Self.restoreNativeSwitcher()
-            try? FileManager.default.removeItem(at: Self.ownershipFile)
+            record.release(token)
             NSLog("Switcher: native shortcut takeover failed: forward=%d backward=%d", forward.rawValue, backward.rawValue)
             return false
         }
@@ -45,10 +45,13 @@ final class NativeShortcutController {
     }
 
     func relinquishOwnership() {
-        guard hasOwnership || ownershipToken != nil else { return }
-        Self.restoreNativeSwitcher()
-        removeOwnershipFileIfCurrent()
-        ownershipToken = nil
+        guard let ownershipToken else { return }
+        // A copy that has taken over since still needs the native shortcuts off.
+        if !record.isHeldByAnotherCopy(than: ownershipToken) {
+            Self.restoreNativeSwitcher()
+            record.release(ownershipToken)
+        }
+        self.ownershipToken = nil
         hasOwnership = false
         NSLog("Switcher: native Cmd+Tab ownership released")
     }
@@ -70,18 +73,9 @@ final class NativeShortcutController {
         process.arguments = [
             String(ProcessInfo.processInfo.processIdentifier),
             token,
-            Self.ownershipFile.path,
+            record.url.path,
         ]
         try process.run()
-    }
-
-    private func removeOwnershipFileIfCurrent() {
-        guard
-            let ownershipToken,
-            let current = try? String(contentsOf: Self.ownershipFile, encoding: .utf8),
-            current == ownershipToken
-        else { return }
-        try? FileManager.default.removeItem(at: Self.ownershipFile)
     }
 
     private enum WatchdogError: LocalizedError {

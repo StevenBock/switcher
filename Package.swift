@@ -38,5 +38,10 @@ let package = Package(
             dependencies: ["SwitcherCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(
+            name: "SwitcherTests",
+            dependencies: ["Switcher", "SwitcherCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )

@@ -7,7 +7,11 @@ import ServiceManagement
 /// development build under `build/` never becomes the copy macOS launches at login.
 enum LoginItemController {
     static var isInstalledCopy: Bool {
-        let bundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        isInstalled(Bundle.main.bundleURL)
+    }
+
+    static func isInstalled(_ bundleURL: URL) -> Bool {
+        let bundlePath = bundleURL.resolvingSymlinksInPath().path
         let roots = [
             "/Applications/",
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path + "/",
@@ -23,9 +27,12 @@ enum LoginItemController {
         status == .enabled
     }
 
-    /// Toggles registration. Returns an error message when macOS refuses the change.
+    /// Toggles registration. Returns an error message when the change isn't allowed.
     @discardableResult
     static func setEnabled(_ enabled: Bool) -> String? {
+        guard isInstalledCopy else {
+            return "Only a copy in the Applications folder can launch at login."
+        }
         do {
             if enabled {
                 try SMAppService.mainApp.register()

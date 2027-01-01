@@ -4,7 +4,10 @@ import CoreGraphics
 import SwitcherCore
 
 final class KeyboardInterceptor {
+    /// Cmd+Tab was pressed.
     var onInvoke: ((SwitchDirection) -> Void)?
+    /// An arrow key was pressed while the switcher is open.
+    var onMove: ((SwitchDirection) -> Void)?
     var onCommit: (() -> Void)?
     var onCancel: (() -> Void)?
     var onFailure: (() -> Void)?
@@ -26,11 +29,10 @@ final class KeyboardInterceptor {
     private var mouseRunLoopSource: CFRunLoopSource?
     private var healthTimer: Timer?
     private var failureReported = false
-    private var sessionIsActive = false
+    /// Used by both the event tap's thread and the main thread. Only touch it through `withSession`.
+    private var session = SwitcherSession()
     private let sessionLock = NSLock()
 
-    private static let tabKeyCode: Int64 = 48
-    private static let escapeKeyCode: Int64 = 53
     private static let commandKeyCodes: [CGKeyCode] = [55, 54]
     private static let hotKeySignature: OSType = 0x5357_5452 // SWTR
     private static let forwardHotKeyID: UInt32 = 1
@@ -132,11 +134,11 @@ final class KeyboardInterceptor {
         keyboardThread = nil
         keyboardLoopStarted = false
         failureReported = false
-        setSessionActive(false)
+        withSession { $0 = SwitcherSession() }
     }
 
     func endSession() {
-        setSessionActive(false)
+        withSession { $0.end() }
     }
 
     private func installHotKeys() -> Bool {
@@ -171,7 +173,7 @@ final class KeyboardInterceptor {
         let identifier = EventHotKeyID(signature: Self.hotKeySignature, id: id)
         var reference: EventHotKeyRef?
         let status = RegisterEventHotKey(
-            UInt32(Self.tabKeyCode),
+            UInt32(SwitcherSession.tabKey),
             modifiers,
             identifier,
             GetApplicationEventTarget(),
@@ -186,7 +188,7 @@ final class KeyboardInterceptor {
         return true
     }
 
-    private func handleHotKey(_ event: EventRef) -> OSStatus {
+    private func handleHotKeyEvent(_ event: EventRef) -> OSStatus {
         var identifier = EventHotKeyID()
         let status = GetEventParameter(
             event,
@@ -201,19 +203,23 @@ final class KeyboardInterceptor {
             return OSStatus(eventNotHandledErr)
         }
 
-        let direction: SwitchDirection
         switch identifier.id {
         case Self.forwardHotKeyID:
-            direction = .forward
+            handleHotKey(.forward)
         case Self.backwardHotKeyID:
-            direction = .backward
+            handleHotKey(.backward)
         default:
             return OSStatus(eventNotHandledErr)
         }
-
-        setSessionActive(true)
-        onInvoke?(direction)
         return noErr
+    }
+
+    func handleHotKey(_ direction: SwitchDirection) {
+        // The previous session may be over but still waiting for its turn on the main queue.
+        finishEndedSession()
+        withSession { $0.hotKeyArrived() }
+        onInvoke?(direction)
+        carryOut(withSession { $0.hotKeyHandled() })
     }
 
     private func runKeyboardEventLoop(tap: CFMachPort, ready: DispatchSemaphore) {
@@ -267,38 +273,63 @@ final class KeyboardInterceptor {
         return recovered
     }
 
-    private func handleKeyboard(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    func handleKeyboard(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let keyboardTap { CGEvent.tapEnable(tap: keyboardTap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
 
-        let flags = event.flags
-        let commandIsDown = flags.contains(.maskCommand)
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-
-        if type == .flagsChanged, isSessionActive(), !commandIsDown {
-            setSessionActive(false)
-            DispatchQueue.main.async { [weak self] in self?.onCommit?() }
-            return Unmanaged.passUnretained(event)
+        let keyEvent: SwitcherSession.KeyEvent
+        switch type {
+        case .flagsChanged:
+            keyEvent = .modifiersChanged
+        case .keyUp:
+            keyEvent = .keyUp(keyCode)
+        default:
+            keyEvent = .keyDown(keyCode, isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
         }
 
-        if keyCode == Self.escapeKeyCode, type == .keyDown, isSessionActive() {
-            setSessionActive(false)
-            DispatchQueue.main.async { [weak self] in self?.onCancel?() }
-            return nil
-        }
+        let response = withSession { $0.handle(keyEvent, modifiers: SessionModifiers(event.flags)) }
+        return carryOut(response) ? Unmanaged.passUnretained(event) : nil
+    }
 
-        if isSessionActive(), let direction = KeyboardNavigation.direction(forKeyCode: keyCode) {
-            if type == .keyDown {
-                DispatchQueue.main.async { [weak self] in self?.onInvoke?(direction) }
+    /// Returns whether the front app should receive the key behind the response.
+    @discardableResult
+    private func carryOut(_ response: SwitcherSession.Response) -> Bool {
+        switch response {
+        case .pass:
+            return true
+        case .swallow:
+            return false
+        case let .move(direction):
+            DispatchQueue.main.async { [weak self] in self?.onMove?(direction) }
+            return false
+        case let .ended(swallowingKey):
+            DispatchQueue.main.async { [weak self] in self?.finishEndedSession() }
+            return !swallowingKey
+        case let .waitingForHotKey(number):
+            // The hot key arrives as soon as the main thread is free. Starting the clock there keeps a busy
+            // main thread from looking like a hot key that will never come.
+            DispatchQueue.main.async { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    guard let self else { return }
+                    self.carryOut(self.withSession { $0.stopWaiting(forHotKey: number) })
+                }
             }
-            return nil
+            return true
         }
+    }
 
-        // Cmd+Tab itself is owned by RegisterEventHotKey. Passing it onward lets Carbon deliver the
-        // press on the main event loop; the disabled native symbolic hot key cannot open the Dock UI.
-        return Unmanaged.passUnretained(event)
+    private func finishEndedSession() {
+        switch withSession({ $0.takeEnding() }) {
+        case .commit:
+            onCommit?()
+        case .cancel:
+            onCancel?()
+        case nil:
+            break
+        }
     }
 
     private func handleMouse(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -319,16 +350,16 @@ final class KeyboardInterceptor {
             return nil
         }
 
-        guard isSessionActive() else { return Unmanaged.passUnretained(event) }
+        guard withSession({ $0.isActive }) else { return Unmanaged.passUnretained(event) }
 
         if shouldCancelForMouseDown?() != false {
-            setSessionActive(false)
+            endSession()
             DispatchQueue.main.async { [weak self] in self?.onCancel?() }
             return Unmanaged.passUnretained(event)
         }
 
         if type == .leftMouseDown, let window = windowAtMouseLocation?() {
-            setSessionActive(false)
+            endSession()
             releaseCommandModifier()
             DispatchQueue.main.async { [weak self] in self?.onWindowClick?(window) }
             return nil
@@ -337,16 +368,10 @@ final class KeyboardInterceptor {
         return Unmanaged.passUnretained(event)
     }
 
-    private func isSessionActive() -> Bool {
+    private func withSession<Result>(_ body: (inout SwitcherSession) -> Result) -> Result {
         sessionLock.lock()
         defer { sessionLock.unlock() }
-        return sessionIsActive
-    }
-
-    private func setSessionActive(_ active: Bool) {
-        sessionLock.lock()
-        sessionIsActive = active
-        sessionLock.unlock()
+        return body(&session)
     }
 
     private func releaseCommandModifier() {
@@ -377,6 +402,16 @@ final class KeyboardInterceptor {
     private static let hotKeyEventCallback: EventHandlerUPP = { _, event, userInfo in
         guard let event, let userInfo else { return OSStatus(eventNotHandledErr) }
         let interceptor = Unmanaged<KeyboardInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
-        return interceptor.handleHotKey(event)
+        return interceptor.handleHotKeyEvent(event)
+    }
+}
+
+private extension SessionModifiers {
+    init(_ flags: CGEventFlags) {
+        self = []
+        if flags.contains(.maskCommand) { insert(.command) }
+        if flags.contains(.maskShift) { insert(.shift) }
+        if flags.contains(.maskAlternate) { insert(.option) }
+        if flags.contains(.maskControl) { insert(.control) }
     }
 }

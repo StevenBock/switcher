@@ -11,6 +11,51 @@ private func AXUIElementGetWindow(_ element: AXUIElement, _ identifier: UnsafeMu
 @_silgen_name("_AXUIElementCreateWithRemoteToken")
 private func AXUIElementCreateWithRemoteToken(_ token: CFData) -> Unmanaged<AXUIElement>?
 
+/// Reads one Accessibility element, and remembers whether its app was too busy to answer.
+private struct ElementReader {
+    let element: AXUIElement
+    private(set) var appWasBusy = false
+
+    init(_ element: AXUIElement) {
+        self.element = element
+        AXUIElementSetMessagingTimeout(element, 0.1)
+    }
+
+    mutating func attribute<T>(_ name: String, as type: T.Type = T.self) -> T? {
+        var value: CFTypeRef?
+        guard succeeded(AXUIElementCopyAttributeValue(element, name as CFString, &value)), let value else {
+            return nil
+        }
+        return value as? T
+    }
+
+    mutating func windowID() -> CGWindowID? {
+        var windowID = CGWindowID(0)
+        guard succeeded(AXUIElementGetWindow(element, &windowID)), windowID != 0 else { return nil }
+        return windowID
+    }
+
+    mutating func frame() -> CGRect {
+        guard
+            let positionValue = attribute(kAXPositionAttribute, as: AXValue.self),
+            let sizeValue = attribute(kAXSizeAttribute, as: AXValue.self)
+        else {
+            return .zero
+        }
+
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        AXValueGetValue(positionValue, .cgPoint, &position)
+        AXValueGetValue(sizeValue, .cgSize, &size)
+        return CGRect(origin: position, size: size)
+    }
+
+    private mutating func succeeded(_ error: AXError) -> Bool {
+        if error == .cannotComplete { appWasBusy = true }
+        return error == .success
+    }
+}
+
 /// Continuously builds window state away from the keyboard callback. All cache and MRU mutations happen
 /// on main; expensive Accessibility calls run on one serial utility queue.
 final class WindowRepository {
@@ -23,6 +68,7 @@ final class WindowRepository {
     private var dockOrderings = [pid_t: WindowOrdering<CGWindowID>]()
     private var recordsByID = [CGWindowID: WindowRecord]()
     private var focusedID: CGWindowID?
+    private var pendingSwitch: PendingSwitch<CGWindowID>?
     private var timer: DispatchSourceTimer?
     private var workspaceObservers = [NSObjectProtocol]()
     private var onRefresh: (([WindowRecord]) -> Void)?
@@ -33,6 +79,7 @@ final class WindowRepository {
     // seen earlier are kept for windows that Core Graphics reports still exist elsewhere.
     private var cachedElements = [CGWindowID: (pid: pid_t, element: AXUIElement)]()
     private var remoteTokenSearches = [pid_t: Set<CGWindowID>]()
+    private var lastRecords = [CGWindowID: WindowRecord]()
 
     func start(onRefresh: @escaping ([WindowRecord]) -> Void) {
         guard timer == nil else { return }
@@ -72,6 +119,35 @@ final class WindowRepository {
         return ids.compactMap { recordsByID[$0] }
     }
 
+    /// Returns the windows for a new switcher session, and whether the first one is the window in front.
+    ///
+    /// The cache can be two seconds old, so this asks the front app which window has focus. That is a few
+    /// short calls to one app, and everything else still comes from the cache.
+    func beginSession() -> (windows: [WindowRecord], frontWindowIsFirst: Bool) {
+        let application = NSWorkspace.shared.frontmostApplication
+        let reported = application.map(frontWindow) ?? .noWindow
+        if let application, reported != .unknown { forgetClosedWindows(of: application) }
+        let front = pendingSwitch?.resolve(reported, now: ProcessInfo.processInfo.systemUptime) ?? reported
+        switch front {
+        case let .window(id):
+            focusedID = id
+        case .noWindow:
+            focusedID = nil
+        case .unknown:
+            break
+        }
+
+        let frontAppWindows = recordsByID.filter {
+            $0.value.application.processIdentifier == application?.processIdentifier
+        }
+        let session = ordering.beginSession(
+            discoveredIDs: Array(recordsByID.keys),
+            front: front,
+            frontAppIDs: Set(frontAppWindows.keys)
+        )
+        return (session.orderedIDs.compactMap { recordsByID[$0] }, session.frontWindowIsFirst)
+    }
+
     func snapshot(for application: NSRunningApplication) -> [WindowRecord] {
         snapshot().filter { $0.application.processIdentifier == application.processIdentifier }
     }
@@ -91,6 +167,11 @@ final class WindowRepository {
     }
 
     func promote(_ id: CGWindowID) {
+        pendingSwitch = PendingSwitch(
+            from: focusedID,
+            to: id,
+            requestedAt: ProcessInfo.processInfo.systemUptime
+        )
         ordering.promote(id)
         focusedID = id
     }
@@ -127,10 +208,12 @@ final class WindowRepository {
         var records = [CGWindowID: WindowRecord]()
         for application in applications {
             let icon = resolvedIcon(for: application)
-            for record in windows(for: application, icon: icon, existingWindows: existingWindows) {
-                records[record.id] = record
+            let existing = existingWindows[application.processIdentifier] ?? []
+            for (id, record) in windows(for: application, icon: icon, existing: existing) {
+                records[id] = record
             }
         }
+        lastRecords = records
 
         let livePIDs = Set(applications.map(\.processIdentifier))
         cachedElements = cachedElements.filter { id, entry in
@@ -144,75 +227,82 @@ final class WindowRepository {
     private func windows(
         for application: NSRunningApplication,
         icon: NSImage,
-        existingWindows: [pid_t: Set<CGWindowID>]
-    ) -> [WindowRecord] {
+        existing: Set<CGWindowID>
+    ) -> [CGWindowID: WindowRecord] {
         let pid = application.processIdentifier
-        let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, 0.1)
-        let elements: [AXUIElement] = copyAttribute(appElement, kAXWindowsAttribute as CFString) ?? []
+        let previous = lastRecords.filter { $0.value.application.processIdentifier == pid }
 
-        var records = [CGWindowID: WindowRecord]()
-        for element in elements {
-            if let record = record(for: element, application: application, icon: icon) {
-                records[record.id] = record
-            }
+        var app = ElementReader(AXUIElementCreateApplication(pid))
+        let elements = app.attribute(kAXWindowsAttribute, as: [AXUIElement].self) ?? []
+        if app.appWasBusy {
+            return WindowCarryOver.merge(
+                found: [:],
+                unanswered: .windowList,
+                previous: previous,
+                stillExists: existing.contains
+            )
         }
+
+        var found = [CGWindowID: WindowRecord]()
+        var unanswered = Set<CGWindowID>()
+        func add(_ element: AXUIElement, expectedID: CGWindowID? = nil) {
+            var window = ElementReader(element)
+            let record = record(for: &window, application: application, icon: icon, expectedID: expectedID)
+            if let record { found[record.id] = record }
+            guard window.appWasBusy else { return }
+            // Even without an answer, the element itself tells which known window it is.
+            let id = record?.id ?? expectedID ?? previous.first { CFEqual($0.value.element, element) }?.key
+            if let id { unanswered.insert(id) }
+        }
+        elements.forEach { add($0) }
 
         // Windows on other Spaces (including full-screen apps) exist in Core Graphics but not in
         // the Accessibility list. Recover them from earlier sightings, then by remote token.
-        var missing = (existingWindows[pid] ?? []).subtracting(records.keys)
-        for id in missing {
-            guard let cached = cachedElements[id], cached.pid == pid,
-                  let record = record(for: cached.element, application: application, icon: icon, expectedID: id)
-            else { continue }
-            records[id] = record
-            missing.remove(id)
+        for id in existing.subtracting(found.keys).subtracting(unanswered) {
+            guard let cached = cachedElements[id], cached.pid == pid else { continue }
+            add(cached.element, expectedID: id)
         }
 
+        let missing = existing.subtracting(found.keys).subtracting(unanswered)
         if missing.isEmpty {
             remoteTokenSearches[pid] = nil
         } else if remoteTokenSearches[pid] != missing {
             remoteTokenSearches[pid] = missing
             for (id, element) in windowElementsByRemoteToken(pid: pid, wanted: missing) {
-                if let record = record(for: element, application: application, icon: icon, expectedID: id) {
-                    records[id] = record
-                }
+                add(element, expectedID: id)
             }
         }
 
-        for record in records.values {
+        for record in found.values {
             cachedElements[record.id] = (pid, record.element)
         }
-        return Array(records.values)
+        return WindowCarryOver.merge(
+            found: found,
+            unanswered: .windows(unanswered),
+            previous: previous,
+            stillExists: existing.contains
+        )
     }
 
     private func record(
-        for element: AXUIElement,
+        for window: inout ElementReader,
         application: NSRunningApplication,
-        icon: NSImage,
+        icon: NSImage?,
         expectedID: CGWindowID? = nil
     ) -> WindowRecord? {
-        AXUIElementSetMessagingTimeout(element, 0.1)
-        guard copyAttribute(element, kAXRoleAttribute as CFString, as: String.self) == kAXWindowRole else {
-            return nil
-        }
+        guard window.attribute(kAXRoleAttribute, as: String.self) == kAXWindowRole else { return nil }
+        guard let windowID = window.windowID(), windowID == expectedID ?? windowID else { return nil }
 
-        var windowID = CGWindowID(0)
-        guard AXUIElementGetWindow(element, &windowID) == .success, windowID != 0 else {
-            return nil
-        }
-        if let expectedID, windowID != expectedID { return nil }
-
-        let frame = frame(of: element)
+        let frame = window.frame()
         guard frame.width >= 80, frame.height >= 50 else { return nil }
 
-        let rawTitle = copyAttribute(element, kAXTitleAttribute as CFString, as: String.self) ?? ""
+        let rawTitle = window.attribute(kAXTitleAttribute, as: String.self) ?? ""
         let title = rawTitle.isEmpty ? (application.localizedName ?? "Untitled Window") : rawTitle
-        let minimized = copyAttribute(element, kAXMinimizedAttribute as CFString, as: Bool.self) ?? false
+        let minimized = window.attribute(kAXMinimizedAttribute, as: Bool.self) ?? false
 
         return WindowRecord(
             id: windowID,
-            element: element,
+            element: window.element,
             application: application,
             title: title,
             frame: frame,
@@ -294,36 +384,40 @@ final class WindowRepository {
     }
 
     private func focusedWindowID() -> CGWindowID? {
-        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return nil }
-        let appElement = AXUIElementCreateApplication(frontmost.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.1)
-        guard let focused: AXUIElement = copyAttribute(appElement, kAXFocusedWindowAttribute as CFString) else {
-            return nil
-        }
-        var windowID = CGWindowID(0)
-        return AXUIElementGetWindow(focused, &windowID) == .success ? windowID : nil
+        guard let application = NSWorkspace.shared.frontmostApplication,
+              var window = focusedWindow(of: application).window else { return nil }
+        return window.windowID()
     }
 
-    private func frame(of element: AXUIElement) -> CGRect {
-        guard
-            let positionValue: AXValue = copyAttribute(element, kAXPositionAttribute as CFString),
-            let sizeValue: AXValue = copyAttribute(element, kAXSizeAttribute as CFString)
-        else {
-            return .zero
-        }
+    /// Asks the front app for its focused window, and lists that window if it opened since the last refresh.
+    private func frontWindow(of application: NSRunningApplication) -> FrontWindow<CGWindowID> {
+        let focused = focusedWindow(of: application)
+        guard var window = focused.window else { return focused.appWasBusy ? .unknown : .noWindow }
+        guard let id = window.windowID() else { return window.appWasBusy ? .unknown : .noWindow }
+        if recordsByID[id] != nil { return .window(id) }
 
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        AXValueGetValue(positionValue, .cgPoint, &position)
-        AXValueGetValue(sizeValue, .cgSize, &size)
-        return CGRect(origin: position, size: size)
+        guard application.activationPolicy == .regular,
+              let record = record(for: &window, application: application, icon: nil) else {
+            return window.appWasBusy ? .unknown : .noWindow
+        }
+        recordsByID[id] = record
+        return .window(id)
     }
 
-    private func copyAttribute<T>(_ element: AXUIElement, _ attribute: CFString, as type: T.Type = T.self) -> T? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success, let value else {
-            return nil
+    /// Drops the front app's windows that closed since the last refresh, so Cmd+Tab can't pick one.
+    private func forgetClosedWindows(of application: NSRunningApplication) {
+        for (id, record) in recordsByID
+        where record.application.processIdentifier == application.processIdentifier {
+            var window = ElementReader(record.element)
+            let isOpen = window.attribute(kAXRoleAttribute, as: String.self) != nil
+            if window.appWasBusy { return }
+            if !isOpen { recordsByID[id] = nil }
         }
-        return value as? T
+    }
+
+    private func focusedWindow(of application: NSRunningApplication) -> (window: ElementReader?, appWasBusy: Bool) {
+        var app = ElementReader(AXUIElementCreateApplication(application.processIdentifier))
+        let element = app.attribute(kAXFocusedWindowAttribute, as: AXUIElement.self)
+        return (element.map(ElementReader.init), app.appWasBusy)
     }
 }

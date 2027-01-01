@@ -8,6 +8,8 @@ final class WindowActivator {
         }
 
         let appElement = AXUIElementCreateApplication(window.application.processIdentifier)
+        // Busy apps stay listed. By default, each call to one could hold up the main thread for seconds.
+        AXUIElementSetMessagingTimeout(appElement, 0.1)
         AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, window.element)
         window.application.activate(options: [.activateAllWindows])

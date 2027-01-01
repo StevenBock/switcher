@@ -35,8 +35,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Repairs a stale native-shortcut state left by a much older build before its watchdog existed.
-        NativeShortcutController.restoreNativeSwitcher()
         panelController.onWindowChosen = { [weak self] window in
             self?.activate(window)
         }
@@ -58,12 +56,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dockHoverMonitor.onDismiss = { [weak self] in
             self?.dismissDockPreview()
         }
-        setupStatusItem()
+        // The demo never takes over Cmd+Tab, so it must leave alone a copy that has.
         if ProcessInfo.processInfo.arguments.contains("--demo") {
+            setupStatusItem()
             showDemoSwitcher()
             return
         }
-        ensureAccessibilityPermission()
+        SingleInstance.replaceOlderCopies { [weak self] in
+            // Repairs a stale native-shortcut state left by a much older build before its watchdog existed.
+            NativeShortcutController.restoreNativeSwitcher()
+            self?.setupStatusItem()
+            self?.ensureAccessibilityPermission()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -106,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         repository.start { [weak self] windows in
             guard let self else { return }
+            self.thumbnailProvider.discardThumbnails(except: windows)
             if !self.initialCachePublished {
                 self.initialCachePublished = true
                 self.thumbnailProvider.prewarm(for: windows) { [weak self] in
@@ -135,6 +140,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let interceptor = KeyboardInterceptor()
         interceptor.onInvoke = { [weak self] direction in
             self?.handleInvoke(direction)
+        }
+        interceptor.onMove = { [weak self] direction in
+            self?.panelController.advance(direction)
         }
         interceptor.onCommit = { [weak self] in
             self?.commitSelection()
@@ -199,14 +207,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let windows = repository.snapshot()
+        let (windows, frontWindowIsFirst) = repository.beginSession()
         guard !windows.isEmpty else {
+            // With nothing on screen, Command shortcuts should keep reaching the front app.
+            keyboardInterceptor?.endSession()
             NSSound.beep()
             return
         }
 
         let thumbnails = thumbnailProvider.cachedThumbnails(for: windows)
-        panelController.present(windows: windows, direction: direction, thumbnails: thumbnails)
+        panelController.present(
+            windows: windows,
+            direction: direction,
+            frontWindowIsFirst: frontWindowIsFirst,
+            thumbnails: thumbnails
+        )
         thumbnailProvider.prewarm(for: windows, forceMissing: true)
     }
 
@@ -323,7 +338,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildStatusMenu() {
+        statusItem?.menu = makeStatusMenu()
+    }
+
+    func makeStatusMenu(isInstalledCopy: Bool = LoginItemController.isInstalledCopy) -> NSMenu {
         let menu = NSMenu()
+        // Otherwise AppKit ignores `isEnabled` and enables every item that has a working action.
+        menu.autoenablesItems = false
 
         let status = NSMenuItem(
             title: AccessibilityPermission.isGranted ? "Accessibility: Granted" : "Accessibility: Required",
@@ -357,21 +378,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dockPreviews.state = dockPreviewsEnabled ? .on : .off
         dockPreviews.isEnabled = AccessibilityPermission.isGranted
 
-        let installed = LoginItemController.isInstalledCopy
         let launchAtLogin = menu.addItem(
-            withTitle: installed ? "Launch at Login" : "Launch at Login (install to ~/Applications first)",
+            withTitle: isInstalledCopy ? "Launch at Login" : "Launch at Login (install to ~/Applications first)",
             action: #selector(toggleLaunchAtLogin),
             keyEquivalent: ""
         )
-        launchAtLogin.state = installed && LoginItemController.isEnabled ? .on : .off
-        launchAtLogin.isEnabled = installed
+        launchAtLogin.state = isInstalledCopy && LoginItemController.isEnabled ? .on : .off
+        launchAtLogin.isEnabled = isInstalledCopy
 
         menu.addItem(.separator())
         menu.addItem(withTitle: "About Switcher", action: #selector(showAbout), keyEquivalent: "")
         menu.addItem(withTitle: "Restore Native Cmd+Tab and Quit", action: #selector(restoreAndQuit), keyEquivalent: "")
         menu.addItem(withTitle: "Quit Switcher", action: #selector(quit), keyEquivalent: "q")
         menu.items.forEach { $0.target = self }
-        statusItem?.menu = menu
+        return menu
     }
 
     @objc private func openAccessibilitySettings() {

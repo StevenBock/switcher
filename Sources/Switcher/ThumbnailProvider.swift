@@ -1,20 +1,23 @@
 import AppKit
 import CoreGraphics
 import ScreenCaptureKit
+import SwitcherCore
 
 /// Maintains a warm preview cache. Shareable-content discovery and capture happen before the switcher
 /// is requested, so opening the panel normally requires no screen-capture work.
 final class ThumbnailProvider {
-    private var cache = [CGWindowID: NSImage]()
-    private var capturedAt = [CGWindowID: Date]()
+    private var cache = PreviewCache<CGWindowID, NSImage>(maximumAge: 8)
     private var refreshInFlight = false
     private var pendingWindows: [WindowRecord]?
     private var completionHandlers = [() -> Void]()
-    private let maximumCachedAge: TimeInterval = 8
 
     func cachedThumbnails(for windows: [WindowRecord]) -> [CGWindowID: NSImage] {
-        let liveIDs = Set(windows.map(\.id))
-        return cache.filter { liveIDs.contains($0.key) }
+        cache.images(for: windows.map(\.id))
+    }
+
+    /// Forgets the previews of closed windows. Unlike `prewarm`, this needs every open window.
+    func discardThumbnails(except openWindows: [WindowRecord]) {
+        cache.discard(except: Set(openWindows.map(\.id)))
     }
 
     func prewarm(for windows: [WindowRecord], forceMissing: Bool = false, completion: (() -> Void)? = nil) {
@@ -23,15 +26,8 @@ final class ThumbnailProvider {
             completeWaiters()
             return
         }
-        let liveIDs = Set(windows.map(\.id))
-        cache = cache.filter { liveIDs.contains($0.key) }
-        capturedAt = capturedAt.filter { liveIDs.contains($0.key) }
-        let now = Date()
-        let targets = windows.filter { window in
-            guard let captured = capturedAt[window.id] else { return true }
-            return forceMissing ? cache[window.id] == nil : now.timeIntervalSince(captured) >= maximumCachedAge
-        }
-        guard !targets.isEmpty else {
+        let requested = cache.idsNeedingCapture(from: windows.map(\.id), now: Date(), onlyMissing: forceMissing)
+        guard !requested.isEmpty else {
             if !refreshInFlight { completeWaiters() }
             return
         }
@@ -42,7 +38,6 @@ final class ThumbnailProvider {
         }
         refreshInFlight = true
 
-        let requested = Set(targets.map(\.id))
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { [weak self] content, error in
             guard let self else { return }
             guard let content, error == nil else {
@@ -84,8 +79,7 @@ final class ThumbnailProvider {
                     if let self, let image {
                         DispatchQueue.main.async {
                             let nsImage = NSImage(cgImage: image, size: .zero)
-                            self.cache[screenWindow.windowID] = nsImage
-                            self.capturedAt[screenWindow.windowID] = Date()
+                            self.cache.store(nsImage, for: screenWindow.windowID, capturedAt: Date())
                         }
                     }
 

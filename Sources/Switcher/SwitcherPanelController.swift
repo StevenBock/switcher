@@ -4,6 +4,7 @@ import SwitcherCore
 
 final class SwitcherPanelController: NSWindowController, NSCollectionViewDataSource {
     private static let itemIdentifier = NSUserInterfaceItemIdentifier("WindowItem")
+    private static let itemSpacing: CGFloat = 12
 
     private let collectionView = NSCollectionView()
     private var windows = [WindowRecord]()
@@ -82,24 +83,37 @@ final class SwitcherPanelController: NSWindowController, NSCollectionViewDataSou
 
         windows.forEach { predecode($0.applicationIcon) }
         thumbnails.values.forEach(predecode)
-        resizePanel(for: windows.count)
+        // Resizing lays out the collection view, which would ask for windows that are gone unless it has
+        // the new count first.
         collectionView.reloadData()
+        resizePanel(for: windows.count)
         window?.contentView?.layoutSubtreeIfNeeded()
         collectionView.layoutSubtreeIfNeeded()
         window?.contentView?.displayIfNeeded()
     }
 
-    func present(windows: [WindowRecord], direction: SwitchDirection, thumbnails: [CGWindowID: NSImage] = [:]) {
+    func present(
+        windows: [WindowRecord],
+        direction: SwitchDirection,
+        frontWindowIsFirst: Bool = true,
+        thumbnails: [CGWindowID: NSImage] = [:]
+    ) {
         prepare(windows: windows, thumbnails: thumbnails)
         // Recenter for the display containing the pointer even when the prepared content is unchanged.
         resizePanel(for: windows.count)
-        selection = SelectionState(count: windows.count, direction: direction)
-        pointerMovementGate.reset(at: pointerLocation())
+        selection = SelectionState(
+            count: windows.count,
+            direction: direction,
+            frontWindowIsFirst: frontWindowIsFirst,
+            isMinimized: { windows[$0].isMinimized }
+        )
+        pointerMovementGate.reset(at: pointerLocation(NSEvent.mouseLocation))
         applySelection()
         window?.orderFrontRegardless()
     }
 
     func advance(_ direction: SwitchDirection) {
+        pointerMovementGate.reset(at: pointerLocation(NSEvent.mouseLocation))
         selection?.advance(direction)
         applySelection()
     }
@@ -127,8 +141,8 @@ final class SwitcherPanelController: NSWindowController, NSCollectionViewDataSou
         let item = collectionView.makeItem(withIdentifier: Self.itemIdentifier, for: indexPath)
         guard let item = item as? WindowCollectionItem else { return item }
         let record = windows[indexPath.item]
-        item.onHover = { [weak self] in
-            self?.selectWindow(at: indexPath.item)
+        item.onHover = { [weak self] event in
+            self?.selectWindow(at: indexPath.item, for: event)
         }
         item.onClick = { [weak self] in
             self?.chooseWindow(at: indexPath.item)
@@ -155,8 +169,8 @@ final class SwitcherPanelController: NSWindowController, NSCollectionViewDataSou
 
         let layout = NSCollectionViewFlowLayout()
         layout.itemSize = NSSize(width: 220, height: 166)
-        layout.minimumInteritemSpacing = 12
-        layout.minimumLineSpacing = 12
+        layout.minimumInteritemSpacing = Self.itemSpacing
+        layout.minimumLineSpacing = Self.itemSpacing
         layout.sectionInset = NSEdgeInsets(top: 4, left: 20, bottom: 20, right: 20)
         collectionView.collectionViewLayout = layout
         collectionView.dataSource = self
@@ -175,6 +189,12 @@ final class SwitcherPanelController: NSWindowController, NSCollectionViewDataSou
         material.addSubview(title)
         material.addSubview(scrollView)
         panel.contentView = material
+        material.addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
 
         NSLayoutConstraint.activate([
             title.leadingAnchor.constraint(equalTo: material.leadingAnchor, constant: 22),
@@ -210,12 +230,40 @@ final class SwitcherPanelController: NSWindowController, NSCollectionViewDataSou
         collectionView.scrollToItems(at: [indexPath], scrollPosition: [.centeredHorizontally, .centeredVertically])
     }
 
-    private func selectWindow(at index: Int) {
+    private func selectWindow(at index: Int, for event: NSEvent) {
         guard isPresented, windows.indices.contains(index) else { return }
-        guard pointerMovementGate.allowsSelection(at: pointerLocation()) else { return }
+        let location = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+        guard pointerMovementGate.allowsSelection(at: pointerLocation(location)) else { return }
         selection?.select(index)
         guard selection?.selectedIndex == index else { return }
         collectionView.selectionIndexPaths = [IndexPath(item: index, section: 0)]
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        deselectIfPointerLeftWindows(event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        deselectIfPointerLeftWindows(event)
+    }
+
+    /// Without this, releasing Command would switch to a window the pointer had already left.
+    private func deselectIfPointerLeftWindows(_ event: NSEvent) {
+        guard isPresented, !isOverWindow(event.locationInWindow) else { return }
+        let previousIndex = selection?.selectedIndex
+        selection?.returnToKeyboardSelection()
+        guard let index = selection?.selectedIndex, index != previousIndex else { return }
+        collectionView.selectionIndexPaths = [IndexPath(item: index, section: 0)]
+    }
+
+    /// Counts each half of the gap between two windows as part of the nearer one, so the highlight doesn't
+    /// flash elsewhere while the pointer crosses it.
+    private func isOverWindow(_ pointInPanel: NSPoint) -> Bool {
+        let point = collectionView.convert(pointInPanel, from: nil)
+        guard collectionView.visibleRect.contains(point) else { return false }
+        return collectionView.visibleItems().contains {
+            $0.view.frame.insetBy(dx: -Self.itemSpacing / 2, dy: -Self.itemSpacing / 2).contains(point)
+        }
     }
 
     private func chooseWindow(at index: Int) {
@@ -224,9 +272,8 @@ final class SwitcherPanelController: NSWindowController, NSCollectionViewDataSou
         onWindowChosen?(windows[index])
     }
 
-    private func pointerLocation() -> PointerLocation {
-        let point = NSEvent.mouseLocation
-        return PointerLocation(x: Double(point.x), y: Double(point.y))
+    private func pointerLocation(_ point: NSPoint) -> PointerLocation {
+        PointerLocation(x: Double(point.x), y: Double(point.y))
     }
 
     private func contentSignature(windows: [WindowRecord], thumbnails: [CGWindowID: NSImage]) -> [String] {
@@ -250,7 +297,7 @@ final class WindowCollectionItem: NSCollectionViewItem {
     private let appLabel = NSTextField(labelWithString: "")
     private let closeButton = NSButton()
 
-    var onHover: (() -> Void)?
+    var onHover: ((NSEvent) -> Void)?
     var onClick: (() -> Void)?
     var onClose: (() -> Void)?
 
@@ -261,7 +308,7 @@ final class WindowCollectionItem: NSCollectionViewItem {
     override func loadView() {
         let root = WindowItemView()
         root.interactiveSubview = closeButton
-        root.onHover = { [weak self] in self?.onHover?() }
+        root.onHover = { [weak self] event in self?.onHover?(event) }
         root.onClick = { [weak self] in self?.onClick?() }
         root.wantsLayer = true
         root.layer?.cornerRadius = 11
@@ -350,7 +397,7 @@ final class WindowCollectionItem: NSCollectionViewItem {
 
 private final class WindowItemView: NSView {
     weak var interactiveSubview: NSView?
-    var onHover: (() -> Void)?
+    var onHover: ((NSEvent) -> Void)?
     var onClick: (() -> Void)?
 
     override func updateTrackingAreas() {
@@ -365,7 +412,7 @@ private final class WindowItemView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        onHover?()
+        onHover?(event)
     }
 
     override func mouseDown(with event: NSEvent) {

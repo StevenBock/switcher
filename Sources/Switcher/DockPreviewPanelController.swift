@@ -111,7 +111,7 @@ final class DockPreviewPanelController: NSWindowController, NSCollectionViewData
         let item = collectionView.makeItem(withIdentifier: Self.itemIdentifier, for: indexPath)
         guard let item = item as? WindowCollectionItem, windows.indices.contains(indexPath.item) else { return item }
         let record = windows[indexPath.item]
-        item.onHover = { [weak self] in
+        item.onHover = { [weak self] _ in
             self?.collectionView.selectionIndexPaths = [indexPath]
         }
         item.onClick = { [weak self] in
